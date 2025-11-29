@@ -102,14 +102,20 @@ in the enabled buffer. REPORT-FN is a function."
          (file-to-check (if project-root
                            (expand-file-name flymake-bean-check-main-file project-root)
                          source-file))
-         (default-directory (if project-root project-root default-directory)))
-
+         (default-directory (if project-root project-root default-directory))
+         ;; Create cache filename for the file being checked
+         (cache-file (let* ((backup-directory-alist (list (cons ".*" temporary-file-directory)))
+                           (name (make-backup-file-name-1 file-to-check)))
+                      (concat name ".~flymake-bean-check~"))))
+    
     (setq flymake-bean-check-process
           (make-process :buffer buffer
                         :name "flymake-bean-check"
                         :noquery t
                         :connection-type 'pipe
-                        :command (list flymake-bean-check-executable file-to-check)
+                        :command (list flymake-bean-check-executable
+                                       file-to-check
+                                       "--cache-filename" cache-file)
                         :sentinel
                         (lambda (proc _event)
                           (when (memq (process-status proc) '(exit signal))
