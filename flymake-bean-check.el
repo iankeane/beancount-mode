@@ -51,13 +51,21 @@
   "Executable file of bean-check."
   :type 'file)
 
-(defvar-local flymake-bean-check-process nil)
+(defcustom flymake-bean-check-main-file nil
+  "Main beancount ledger file to check (relative to project root).
+When set, flymake will search parent directories for this file and check
+it instead of the current file. This allows multi-file projects with
+`include` statements to work correctly.
 
-(defun flymake-bean-check-cache-filename (file)
-  "Create the bean-check cache file name for FILE."
-  (let* ((backup-directory-alist (list (cons ".*" temporary-file-directory)))
-	 (name (make-backup-file-name-1 file)))
-    (concat name ".~flymake-bean-check~")))
+If nil (the default), checks the current file directly, which works for
+single-file ledgers but will show errors for undefined accounts/commodities
+in included files.
+
+Common values: \"ledger.beancount\", \"main.beancount\", \"journal.beancount\""
+  :type '(choice (const :tag "Check current file only" nil)
+                 (string :tag "Main ledger filename")))
+
+(defvar-local flymake-bean-check-process nil)
 
 ;;;###autoload
 (defun flymake-bean-check-enable ()
@@ -75,20 +83,33 @@ in the enabled buffer. REPORT-FN is a function."
   (unless (executable-find flymake-bean-check-executable)
     (error "The executable %s doesn't exist. See `flymake-bean-check-executable'"
            flymake-bean-check-executable))
+
   (when (and flymake-bean-check-process
              (process-live-p flymake-bean-check-process))
     (kill-process flymake-bean-check-process))
+
+  ;; Save current file first so bean-check sees latest changes
+  (when (buffer-modified-p)
+    (save-buffer))
+
   (let* ((source (current-buffer))
+         (source-file (buffer-file-name))
          (buffer (generate-new-buffer "*flymake-bean-check*"))
-         (cache-file (flymake-bean-check-cache-filename (buffer-file-name))))
+         ;; Try to find main ledger file if configured
+         (project-root (when flymake-bean-check-main-file
+                        (locate-dominating-file source-file flymake-bean-check-main-file)))
+         ;; Use main file if found, otherwise use current file
+         (file-to-check (if project-root
+                           (expand-file-name flymake-bean-check-main-file project-root)
+                         source-file))
+         (default-directory (if project-root project-root default-directory)))
+
     (setq flymake-bean-check-process
           (make-process :buffer buffer
                         :name "flymake-bean-check"
                         :noquery t
                         :connection-type 'pipe
-                        :command (list flymake-bean-check-executable
-                                       "/dev/stdin"
-                                       "--cache-filename" cache-file)
+                        :command (list flymake-bean-check-executable file-to-check)
                         :sentinel
                         (lambda (proc _event)
                           (when (memq (process-status proc) '(exit signal))
@@ -98,18 +119,24 @@ in the enabled buffer. REPORT-FN is a function."
                                   (let (result)
                                     (while (re-search-forward flymake-bean-check-location-regexp
                                                               nil t)
-                                      (pcase-let*
-                                          ((message (match-string 2))
-                                           (`(,begin . ,end) (flymake-diag-region
-                                                              source
-                                                              (string-to-number (match-string 1)))))
-                                        (push (flymake-make-diagnostic source begin end
-                                                                       :error message)
-                                              result)))
+                                      (let* ((message (match-string 2))
+                                             (line-num (string-to-number (match-string 1)))
+                                             ;; Extract the filename from the error message
+                                             (error-file (save-excursion
+                                                          (goto-char (match-beginning 0))
+                                                          (when (looking-at (rx (group (+? nonl)) ":"))
+                                                            (match-string 1)))))
+                                        ;; Only report errors for the current file
+                                        (when (and error-file
+                                                  (string= (file-truename error-file)
+                                                          (file-truename source-file)))
+                                          (pcase-let ((`(,begin . ,end)
+                                                      (flymake-diag-region source line-num)))
+                                            (push (flymake-make-diagnostic source begin end
+                                                                          :error message)
+                                                  result)))))
                                     (funcall report-fn (nreverse result))))
-                              (kill-buffer buffer))))))
-    (process-send-region flymake-bean-check-process (point-min) (point-max))
-    (process-send-eof flymake-bean-check-process)))
+                              (kill-buffer buffer))))))))
 
 (provide 'flymake-bean-check)
 ;;; flymake-bean-check.el ends here
